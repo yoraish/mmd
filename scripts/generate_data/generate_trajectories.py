@@ -42,12 +42,14 @@ def generate_collision_free_trajectories(
     tensor_args=None,
     debug=False,
     is_start_goal_near_limits=False,
+    env_kwargs=None,
 ):
     # -------------------------------- Load env, robot, task ---------------------------------
     # Environment
     print("hybrid planner")
     env_class = getattr(environments, env_id)
-    env = env_class(tensor_args=tensor_args)
+    env_kwargs = dict(env_kwargs or {})
+    env = env_class(**env_kwargs, tensor_args=tensor_args)
 
     # Robot
     robot_class = getattr(robots, robot_id)
