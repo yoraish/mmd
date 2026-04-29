@@ -272,6 +272,7 @@ The implementation preserves the core ControlNet invariants:
 | Trainable copied branch | Control encoder/mid blocks copied from base |
 | Condition encoder | `SDFSpatialPyramid2D` |
 | Zero-effect initialization | zero map adapters + zero global gate + zero residual convs |
+| Low-noise spatial trust | spatial residuals are linearly timestep-gated after zero-conv output |
 | Residual injection | existing `down_block_additional_residuals` and `mid_block_additional_residual` hooks |
 | Same noisy input to both branches | `x_t` feeds base and ControlNet branch |
 
@@ -281,6 +282,7 @@ Important initialization details:
 - `zero_map_adapters_*` start at zero
 - `zero_conv_*` residual bridges start at zero
 - optional global context gate starts at zero
+- spatial residuals are multiplied by a deterministic timestep gate after the zero convs: low-noise steps keep full residual strength, while high-noise steps keep only a small residual floor because waypoint-local SDF lookup is least reliable when `x_t` is close to random noise
 - a fresh wrapper output equals the base output at initialization
 
 The staged-gradient behavior is expected with double zero initialization: outer zero convs receive gradients first, map adapters receive gradients after zero convs update, and the SDF pyramid receives gradients after map adapters update.
@@ -321,6 +323,12 @@ traj_pos_maxs
 
 The diffusion loss remains unchanged. Only the conditioning inputs changed: `ControlledDiffusionModel.loss(...)` now receives `sdf_grid`, `sdf_limits`, `traj_pos_mins`, and `traj_pos_maxs` so waypoint sampling can be computed in the correct coordinate frame.
 
+Normalizer contract:
+
+- spatial ControlNet training uses the pretrained base model dataset normalizer by default
+- `normalizer_dataset_subdir` is resolved from `pretrained_model_dir/args.yaml` unless explicitly overridden
+- this keeps the frozen base denoiser, training SDF lookup, and MPD inference SDF lookup in the same normalized coordinate system
+
 Training saves `controlnet_config.yaml` so inference can reconstruct the correct architecture before loading checkpoints. The config records the conditioning mode, SDF channel count, pyramid channels, normalizer stats, and SDF metadata.
 
 ### Inference Wiring
@@ -335,6 +343,8 @@ mmd/models/diffusion_models/controlnet.py::ControlNetInferenceWrapper
 Spatial inference behavior:
 
 - `MPD` loads the SDF channels cache for the current `env_scale`.
+- spatial checkpoints require the 2-channel `sdf_channels_cache_dir`; legacy `sdf_cache_dir` remains only for `legacy_global` checkpoints
+- MPD validates saved spatial normalizer stats against the inference dataset normalizer before wrapping the base UNet
 - spatial mode validates `version`, `channel_order`, `target_size`, and `limits` metadata.
 - `ControlNetInferenceWrapper` computes `P32/P16/P8` once because the map is fixed for one planner instance.
 - The wrapper still samples cached pyramid maps every denoising step because `x_t` changes every step.
@@ -1079,6 +1089,7 @@ At each summary step (`steps_til_summary`):
 - `train_loss`
 - `val_loss` (when validation dataloader is enabled)
 - step index (`train_steps_current`) as wandb step
+- spatial residual diagnostics: pre/post-gate residual norms and batch timestep-gate range
 
 ### Common Pitfalls
 

@@ -184,9 +184,11 @@ def get_start_goal_pos_random_in_env(num_agents,
                                      env_class,
                                      tensor_args,
                                      margin=0.15,
-                                     obstacle_margin=0.08,
+                                     obstacle_margin=0.16,
                                      env_scale: float = None,
                                      max_attempts_per_point: int = 1000):
+    # obstacle_margin is the minimum SDF clearance used only for start/goal sampling.
+    # This is different from obstacle_cutoff_margin, which is used by PlanningTask collision costs.
     # In this map, agents can be place anywhere with x y in [-0.9, 0.9]. As long as they are not too close to
     # each other.
     import inspect

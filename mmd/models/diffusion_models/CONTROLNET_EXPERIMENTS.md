@@ -5,6 +5,8 @@ For the adapter design, deferred alternatives, training setup, and inference wir
 
 **Target**: EnvConveyor2D-RobotPlanarDisk
 
+**2026-04-24 architecture reset note**: prior global-FiLM benchmark results are retained as historical measurements, but they should not be interpreted as validating the final ControlNet/T2I-adapter architecture. The new implementation path treats `MapSDFEncoder -> cond_emb = t_emb + sdf_emb` as `legacy_global` compatibility and introduces `conditioning_mode='spatial'`: `SDFSpatialPyramid2D` encodes the 2-channel SDF cache, waypoint-local `grid_sample` queries pyramid features at the current noisy trajectory positions, zero-initialized map adapters inject those features into the copied ControlNet branch, and the existing zero-conv residual bridges preserve exact frozen-backbone behavior at initialization. Fresh experiments should be started from this spatial architecture and a newly built 2-channel cache.
+
 ---
 
 ## 1. Benchmark Evaluation Plan (Best Hyperparameter Baseline vs ControlNet)
@@ -973,7 +975,161 @@ Each cell is listed as `control_scale=0.5 / 1.0 / 1.5`.
 
 ---
 
-## 9. Metric Definitions and Aggregation Rules
+## 9. Spatial Base-Normalizer Hybrid Training Run
+
+This section records the completed spatial ControlNet training run after the base-normalizer refactor. This run is not directly comparable to the earlier `legacy_global` ControlNet runs because the architecture now uses waypoint-local spatial SDF pyramid conditioning and the dataset is the hybrid multiscale dataset rather than the older balanced `3000`-trajectory multiscale dataset.
+
+### Training Command
+
+```bash
+PYTHONUNBUFFERED=1 python -u scripts/train_diffusion/train_controlnet.py \
+  --pretrained_model_dir data_trained_models/EnvConveyor2D-RobotPlanarDisk \
+  --dataset_subdir EnvConveyor2D-RobotPlanarDisk-multiscale-hybrid \
+  --sdf_channels_cache_dir data_trained_models/EnvConveyor2D-RobotPlanarDisk/controlnet/sdf_channels_cache_2ch_256 \
+  --controlnet_conditioning_mode spatial \
+  --results_dir logs_controlnet_spatial_base_normalizer_hybrid \
+  --batch_size 32 \
+  --lr 1e-4 \
+  --num_train_steps 40000 \
+  --steps_til_summary 100 \
+  --steps_til_ckpt 1000 \
+  --wandb_mode disabled
+```
+
+### Verified Artifacts
+
+Run directory:
+
+`logs_controlnet_spatial_base_normalizer_hybrid/0/`
+
+Verified files:
+
+- `args.yaml`
+- `controlnet_config.yaml`
+- `train_subset_indices.pt`
+- `val_subset_indices.pt`
+- `checkpoints/controlnet_epoch_0741_iter_040000_state_dict.pth`
+- `checkpoints/controlnet_current_state_dict.pth`
+- `checkpoints/ema_controlnet_current_state_dict.pth`
+- `checkpoints/ema_controlnet_final_state_dict.pth`
+- `checkpoints/controlnet_best_val_state_dict.pth`
+- `checkpoints/ema_controlnet_best_val_state_dict.pth`
+- `checkpoints/train_losses.npy`
+- `checkpoints/val_losses.npy`
+
+The launcher-created `logfile` exists but is empty. For this run, the authoritative persisted metrics are the checkpoint artifacts and `.npy` loss arrays.
+
+### Configuration Verification
+
+`controlnet_config.yaml` records:
+
+- `conditioning_mode: spatial`
+- `sdf_in_channels: 2`
+- `sdf_channels_cache_dir: data_trained_models/EnvConveyor2D-RobotPlanarDisk/controlnet/sdf_channels_cache_2ch_256`
+- `sdf_cache_dir: null`
+- `normalizer_dataset_subdir: EnvConveyor2D-RobotPlanarDisk`
+- `dataset_subdir: EnvConveyor2D-RobotPlanarDisk-multiscale-hybrid`
+- `n_diffusion_steps: 25`
+
+`args.yaml` records:
+
+- `num_train_steps: 40000`
+- `batch_size: 32`
+- `steps_til_summary: 100`
+- `steps_til_ckpt: 1000`
+- `wandb_mode: disabled`
+
+### Dataset and Split Verification
+
+Post-run dataset reconstruction succeeded with:
+
+- dataset length: `1800`
+- trajectory shape: `[64, 4]`
+- sample spatial SDF grid shape: `[2, 256, 256]`
+- normalizer source: `EnvConveyor2D-RobotPlanarDisk`
+- normalizer position mins: `[-0.9474023580551147, -0.9471709132194519]`
+- normalizer position maxs: `[0.9472891092300415, 0.9472224712371826]`
+
+Scale counts in the full dataset:
+
+| Scale | Total | Train | Val |
+|-------|-------|-------|-----|
+| `1.0` | 200 | 190 | 10 |
+| `1.1` | 200 | 190 | 10 |
+| `1.2` | 200 | 190 | 10 |
+| `1.3` | 300 | 285 | 15 |
+| `1.4` | 400 | 380 | 20 |
+| `1.5` | 500 | 475 | 25 |
+
+Total split:
+
+- train: `1710`
+- val: `90`
+- train batches at `batch_size=32`: `54`
+
+### Loss Summary
+
+The saved loss arrays contain `391` train entries and `391` validation entries. Because scalar arrays are saved on checkpoint steps, the persisted arrays cover steps `0` through `39000`; the final model checkpoint at step `40000` exists.
+
+| Step | Train Loss | Val Loss |
+|------|------------|----------|
+| `0` | `1.091455` | `0.934849` |
+| `1000` | `0.082524` | `0.068397` |
+| `5000` | `0.064661` | `0.060724` |
+| `10000` | `0.057134` | `0.062196` |
+| `18000` | `0.052828` | `0.072073` |
+| `30000` | `0.053756` | `0.066284` |
+| `39000` | `0.048724` | `0.078430` |
+
+Best persisted values:
+
+- best train loss: `0.041842` at step `26700`
+- best val loss: `0.055265` at step `18400`
+
+Interpretation:
+
+- The optimization objective converged quickly: most of the loss drop happened in the first `1000` steps.
+- The run continued to improve train loss after validation had already bottomed out.
+- Validation loss is still low at the end, but the best validation checkpoint is the more defensible evaluation candidate than the final non-EMA checkpoint.
+- The earlier legacy run reported best validation loss around `0.097`; this spatial run reached a lower persisted validation minimum, but this comparison is only directional because the architecture and dataset changed together.
+
+### Checkpoint Load Verification
+
+The following checkpoints loaded into the reconstructed spatial ControlNet with `strict=True`, with `0` missing and `0` unexpected keys:
+
+- `controlnet_epoch_0741_iter_040000_state_dict.pth`
+- `ema_controlnet_final_state_dict.pth`
+- `controlnet_best_val_state_dict.pth`
+- `ema_controlnet_best_val_state_dict.pth`
+
+This verifies that the saved checkpoints match the reconstructed model configuration.
+
+### Candidate Checkpoints for Evaluation
+
+Use these checkpoints first:
+
+1. `logs_controlnet_spatial_base_normalizer_hybrid/0/checkpoints/ema_controlnet_best_val_state_dict.pth`
+2. `logs_controlnet_spatial_base_normalizer_hybrid/0/checkpoints/controlnet_best_val_state_dict.pth`
+3. `logs_controlnet_spatial_base_normalizer_hybrid/0/checkpoints/ema_controlnet_final_state_dict.pth`
+4. `logs_controlnet_spatial_base_normalizer_hybrid/0/checkpoints/controlnet_epoch_0741_iter_040000_state_dict.pth`
+
+Rationale:
+
+- best-val checkpoints align with the observed validation minimum near step `18400`
+- EMA remains the safer default for denoising stability
+- final checkpoints are useful to test whether extra adapter fitting improves planning despite higher validation loss
+
+### Recommended Next Steps
+
+1. Run a tiny inference smoke with `ema_controlnet_best_val_state_dict.pth` at `env_scale=1.2`, `num_agents=6`, `num_trials_per_combination=1` to verify MPD integration with the final run directory.
+2. Regenerate benchmark worker scripts so they point to the new spatial checkpoint and write a new `run_label` such as `spatial_hybrid_ema_bestval`.
+3. Run a paired benchmark slice against the old primary result set on `env_scale=1.4` and `1.5`, `num_agents=12` and `15`, `10` trials per combination.
+4. Compare `control_scale=1.0` and `1.5` on the new spatial checkpoint before launching a larger `1.0-1.5` sweep, because the old ablation showed that `1.5` can remove high-scale failures while introducing occasional low-scale failures.
+5. Only collect more hybrid data if the benchmark slice shows weak high-scale generalization or large final-vs-best-val disagreement. If more data is collected, prioritize additional samples at `scale_1.30`, `scale_1.40`, and `scale_1.50` rather than more easy-scale samples.
+
+---
+
+## 10. Metric Definitions and Aggregation Rules
 
 This section explains how the metrics reported throughout this document are computed in the current inference pipeline.
 
@@ -1580,3 +1736,11 @@ Several hypotheses explain why training on RRT+GPMP2 trajectories produces weake
 - `controlnet_hybrid_v2_bestval` is a viable checkpoint for `env_scale ≥ 1.3` when only 6–9 agents are needed.
 - The self-distillation concern motivating the hybrid dataset does not appear to justify the performance cost. The original training data source (`EnvConveyor2D-RobotPlanarDisk-multiscale/`) is the preferred training set for further ControlNet experiments.
 - Next investigation priority: regenerate the hybrid dataset with `rrt_max_time ≥ 300s` and retrain v2-style to test whether improved data quality (fewer skipped contexts) closes the gap.
+
+---
+
+### Post-Benchmark Analysis
+
+Full root-cause analysis, training dynamics, dataset distribution comparison, and the prioritised experimental roadmap (Tier 1 cheap ablations → Tier 2 data fix → Tier 3 architecture) are in:
+
+`docs/controlnet_hypothesis_analysis_2026_03_29.md`

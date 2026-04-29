@@ -14,7 +14,7 @@ from experiment_launcher.utils import is_local
 
 env_id: str = 'EnvDropRegion2D'
 robot_id: str = 'RobotPlanarDisk'
-num_contexts = 10  # Reduced for testing - increase to 500 later
+num_contexts = 500
 num_trajectories_per_context = 20
 threshold_start_goal_pos: float = 0.5
 is_start_goal_near_limits: bool = False

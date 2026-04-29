@@ -56,6 +56,10 @@ class MMDParams:
     runtime_limit = 60  # 1 minute.
     data_adherence_linear_deviation_fraction = 0.1  # Points closer to start-goal line than fraction * length adhere.
 
+    # ControlNet inference.
+    controlnet_conditioning_mode = None
+    use_zero_gated_global_context = None
+
     # Torch.
     tensor_args = {'device': device, 'dtype': torch.float32}
 
@@ -80,4 +84,3 @@ class MMDParams:
                 print(f"Hyperparameter override: {param_name} = {param_value}")
             else:
                 print(f"Warning: Unknown parameter '{param_name}' - skipping")
-

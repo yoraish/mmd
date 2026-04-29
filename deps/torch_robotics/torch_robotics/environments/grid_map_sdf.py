@@ -13,6 +13,7 @@ class GridMapSDF:
     def __init__(self, limits, cell_size, obj_list, tensor_args=None):
 
         self.limits = limits
+        print(f"GridMapSDF: limits = {self.limits}")
         self.dim = limits.shape[-1]
 
         self.tensor_args = tensor_args
@@ -30,7 +31,7 @@ class GridMapSDF:
         self.sdf_tensor = None
         self.grad_sdf_tensor = None
         self.precompute_sdf()
-
+        print("tensor args = ", self.tensor_args)
     def precompute_sdf(self):
         # create voxel grid of points
         basis_ranges = [
@@ -65,6 +66,7 @@ class GridMapSDF:
     def compute_signed_distance_raw(self, x):
         sdf = None
         for obj in self.obj_list:
+            #print(f"object coordinates = {obj.get_coordinates()}")
             sdf_obj = obj.compute_signed_distance(x)
             if sdf is None:
                 sdf = sdf_obj
@@ -80,6 +82,14 @@ class GridMapSDF:
 
     def compute_signed_distance(self, X, **kwargs):
         return self.get_sdf(X, **kwargs)
+
+    def get_normalized_truncated_sdf_tensor(self, truncate_distance=0.2):
+        if self.sdf_tensor is None:
+            raise RuntimeError('SDF grid has not been precomputed yet.')
+        if truncate_distance <= 0:
+            raise ValueError(f'truncate_distance must be positive, got {truncate_distance}')
+
+        return torch.clamp(self.sdf_tensor, -truncate_distance, truncate_distance) / truncate_distance
 
     def get_sdf(self, X, **kwargs):
         """
@@ -112,6 +122,31 @@ class GridMapSDF:
         sdf_vals += (X * grad_sdf).sum(-1) - (X_detached * grad_sdf).sum(-1)
 
         return sdf_vals
+
+    def render_normalized_truncated_sdf(self, ax=None, fig=None, truncate_distance=0.2,
+                                        cmap='coolwarm', draw_zero_level=True):
+        if self.dim != 2:
+            raise NotImplementedError('render_normalized_truncated_sdf currently supports only 2D SDF grids.')
+
+        sdf_tensor = self.get_normalized_truncated_sdf_tensor(truncate_distance=truncate_distance)
+
+        X = self.points_for_sdf[..., 0].detach().cpu().numpy()
+        Y = self.points_for_sdf[..., 1].detach().cpu().numpy()
+        sdf_np = sdf_tensor.detach().cpu().numpy()
+        levels = np.linspace(-1.0, 1.0, 101)
+
+        ctf = ax.contourf(X, Y, sdf_np, levels=levels, cmap=cmap, vmin=-1.0, vmax=1.0)
+        if draw_zero_level:
+            ax.contour(X, Y, sdf_np, levels=[0.0], colors='black', linewidths=1.5)
+        if fig is not None:
+            fig.colorbar(ctf, orientation='vertical')
+
+        limits_np = self.limits.detach().cpu().numpy()
+        ax.set_xlim(limits_np[0][0], limits_np[1][0])
+        ax.set_ylim(limits_np[0][1], limits_np[1][1])
+        ax.set_aspect('equal')
+        ax.set_xlabel('x')
+        ax.set_ylabel('y')
 
     def zero_grad(self):
         pass

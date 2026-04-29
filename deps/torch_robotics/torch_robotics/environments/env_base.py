@@ -221,6 +221,17 @@ class EnvBase(ABC):
         ax.set_xlabel('x')
         ax.set_ylabel('y')
 
+    def render_normalized_truncated_sdf(self, ax=None, fig=None, truncate_distance=0.2, **kwargs):
+        if self.grid_map_sdf_obj_fixed is None:
+            raise RuntimeError('render_normalized_truncated_sdf requires precomputed fixed-object SDFs.')
+
+        self.grid_map_sdf_obj_fixed.render_normalized_truncated_sdf(
+            ax=ax,
+            fig=fig,
+            truncate_distance=truncate_distance,
+            **kwargs,
+        )
+
     def render_grad_sdf(self, ax=None, fig=None):
         # draw gradient of sdf
         xs = torch.linspace(self.limits_np[0][0], self.limits_np[1][0], steps=40, **self.tensor_args)
@@ -329,4 +340,3 @@ if __name__ == '__main__':
     # Render gradient of sdf
     env.render_grad_sdf(ax, fig)
     plt.show()
-

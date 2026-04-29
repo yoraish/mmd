@@ -31,15 +31,16 @@ class TrajectoryDatasetBase(Dataset, abc.ABC):
                  obstacle_cutoff_margin=None,
                  env_scale=None,
                  tensor_args=None,
+                 metadata_subdir='0',
                  **kwargs):
 
         self.tensor_args = tensor_args
 
         self.dataset_subdir = dataset_subdir
         self.base_dir = os.path.join(dataset_base_dir, self.dataset_subdir)
-        # Get the args and metadata file from the '0' directory of this dataset. This includes obstacles.
-        self.args = load_params_from_yaml(os.path.join(self.base_dir, '0', 'args.yaml'))
-        self.metadata = load_params_from_yaml(os.path.join(self.base_dir, '0', 'metadata.yaml'))
+        # Get the args and metadata file from the metadata_subdir of this dataset. This includes obstacles.
+        self.args = load_params_from_yaml(os.path.join(self.base_dir, metadata_subdir, 'args.yaml'))
+        self.metadata = load_params_from_yaml(os.path.join(self.base_dir, metadata_subdir, 'metadata.yaml'))
 
         if obstacle_cutoff_margin is not None:
             self.args['obstacle_cutoff_margin'] = obstacle_cutoff_margin

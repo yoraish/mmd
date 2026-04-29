@@ -4,6 +4,7 @@ Adapted from https://github.com/jacarvalho/mpd-public
 import os
 import pickle
 import time
+import inspect
 from pathlib import Path
 
 import torch
@@ -25,6 +26,58 @@ from torch_robotics import environments, robots
 from torch_robotics.tasks.tasks import PlanningTask
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from mmd.common.trajectory_utils import densify_trajs
+
+
+BASE = Path(__file__).resolve().parents[2]
+
+
+def _is_multiscale_mode(results_dir):
+    return 'generate_multiscale_data_hybrid' in Path(results_dir).as_posix()
+
+
+def _resolve_results_dir(env_id, robot_id, scale, seed, results_dir):
+    if not _is_multiscale_mode(results_dir):
+        return results_dir
+
+    scale_seed_dir = BASE / 'data_trajectories' / f'{env_id}-{robot_id}-multiscale-hybrid' / f'scale_{scale:.2f}' / str(seed)
+    scale_seed_dir.mkdir(parents=True, exist_ok=True)
+    return str(scale_seed_dir)
+
+
+def _write_metadata(results_dir, metadata):
+    with open(os.path.join(results_dir, 'metadata.yaml'), 'w') as f:
+        yaml.dump(metadata, f, Dumper=yaml.Dumper)
+
+
+def _write_args(results_dir, args_data):
+    with open(os.path.join(results_dir, 'args.yaml'), 'w') as f:
+        yaml.dump(args_data, f, Dumper=yaml.Dumper)
+
+
+def _save_failed_context_artifacts(results_dir):
+    empty_trajs = torch.empty(0)
+    torch.save(empty_trajs, os.path.join(results_dir, 'trajs-free.pt'))
+    torch.save(empty_trajs, os.path.join(results_dir, 'trajs-collision.pt'))
+
+
+def _build_generation_result(status, num_trajectories_coll=0, num_trajectories_free=0, planner_ran=False):
+    return {
+        'status': status,
+        'num_trajectories_coll': num_trajectories_coll,
+        'num_trajectories_free': num_trajectories_free,
+        'planner_ran': planner_ran,
+    }
+
+
+def _env_supports_scale(env_id):
+    env_class = getattr(environments, env_id)
+    return 'scale' in inspect.signature(env_class.__init__).parameters
+
+
+def _build_env_kwargs(env_id, scale):
+    if not _env_supports_scale(env_id):
+        return None
+    return {'scale': scale}
 
 
 def generate_collision_free_trajectories(
@@ -65,6 +118,7 @@ def generate_collision_free_trajectories(
 
     # -------------------------------- Start, Goal states ---------------------------------
     start_state_pos, goal_state_pos = None, None
+    found_valid_start_goal = False
     for _ in range(n_tries):
         q_free = task.random_coll_free_q(n_samples=2)
         start_state_pos = q_free[0]
@@ -89,12 +143,12 @@ def generate_collision_free_trajectories(
                 goal_state_pos[dim] = robot.q_min[dim] + dim_range * 0.1
 
         if torch.linalg.norm(start_state_pos - goal_state_pos) > threshold_start_goal_pos:
+            found_valid_start_goal = True
             break
 
-    if start_state_pos is None or goal_state_pos is None:
-        raise ValueError(f"No collision free configuration was found\n"
-                         f"start_state_pos: {start_state_pos}\n"
-                         f"goal_state_pos:  {goal_state_pos}\n")
+    if not found_valid_start_goal:
+        _save_failed_context_artifacts(results_dir)
+        return _build_generation_result(status='no_valid_start_goal')
 
     n_trajectories = num_trajectories_per_context
 
@@ -224,9 +278,18 @@ def generate_collision_free_trajectories(
         pickle.dump(results_data_dict, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
     # -------------------------------- Visualize ---------------------------------
+    trajs = trajs_last_iter_free
+    if len(trajs) == 0:
+        num_trajectories_coll, num_trajectories_free = len(trajs_last_iter_coll), len(trajs_last_iter_free)
+        return _build_generation_result(
+            status='zero_free_trajectories',
+            num_trajectories_coll=num_trajectories_coll,
+            num_trajectories_free=num_trajectories_free,
+            planner_ran=True,
+        )
+
     planner_visualizer = PlanningVisualizer(task=task)
 
-    trajs = trajs_last_iter_free
     pos_trajs = robot.get_position(trajs)
     start_state_pos = pos_trajs[0][0]
     goal_state_pos = pos_trajs[0][-1]
@@ -290,7 +353,12 @@ def generate_collision_free_trajectories(
     # )
 
     num_trajectories_coll, num_trajectories_free = len(trajs_last_iter_coll), len(trajs_last_iter_free)
-    return num_trajectories_coll, num_trajectories_free
+    return _build_generation_result(
+        status='completed',
+        num_trajectories_coll=num_trajectories_coll,
+        num_trajectories_free=num_trajectories_free,
+        planner_ran=True,
+    )
 
 
 def generate_skill_only_trajectories(
@@ -713,6 +781,8 @@ def experiment(
 
     robot_id: str = 'RobotPlanarDisk',
 
+    scale: float = 1.0,
+
     n_support_points: int = 64,
     duration: float = 5.0,  # seconds
 
@@ -743,11 +813,15 @@ def experiment(
     if debug:
         fix_random_seed(seed)
 
+    save_dir = _resolve_results_dir(env_id, robot_id, scale, seed, results_dir)
+
     print(f'\n\n-------------------- Generating data --------------------')
     print(f'Seed:  {seed}')
     print(f'Env:   {env_id}')
     print(f'Robot: {robot_id}')
     print(f'num_trajectories: {num_trajectories}')
+    print(f'scale: {scale:.2f}')
+    print(f'save_dir: {save_dir}')
 
     ####################################################################################################################
     tensor_args = {'device': device, 'dtype': torch.float32}
@@ -755,24 +829,43 @@ def experiment(
     metadata = {
         'env_id': env_id,
         'robot_id': robot_id,
-        'num_trajectories': num_trajectories
+        'num_trajectories': num_trajectories,
+        'scale': float(scale),
+        'seed': int(seed),
+        'status': 'started',
     }
-    with open(os.path.join(results_dir, 'metadata.yaml'), 'w') as f:
-        yaml.dump(metadata, f, Dumper=yaml.Dumper)
+    _write_metadata(save_dir, metadata)
 
-    num_trajectories_coll, num_trajectories_free = generate_collision_free_trajectories(
-        env_id,
-        robot_id,
-        num_trajectories,
-        results_dir,
-        threshold_start_goal_pos=threshold_start_goal_pos,
-        obstacle_cutoff_margin=obstacle_cutoff_margin,
-        n_support_points=n_support_points,
-        duration=duration,
-        is_start_goal_near_limits=is_start_goal_near_limits,
-        tensor_args=tensor_args,
-        debug=debug
-    )
+    if _is_multiscale_mode(results_dir):
+        args_data = {
+            'threshold_start_goal_pos': float(threshold_start_goal_pos),
+            'obstacle_cutoff_margin': float(obstacle_cutoff_margin),
+            'env_scale': float(scale),
+            'seed': int(seed),
+        }
+        _write_args(save_dir, args_data)
+
+    env_kwargs = _build_env_kwargs(env_id, scale)
+
+    try:
+        generation_result = generate_collision_free_trajectories(
+            env_id,
+            robot_id,
+            num_trajectories,
+            save_dir,
+            threshold_start_goal_pos=threshold_start_goal_pos,
+            obstacle_cutoff_margin=obstacle_cutoff_margin,
+            n_support_points=n_support_points,
+            duration=duration,
+            is_start_goal_near_limits=is_start_goal_near_limits,
+            tensor_args=tensor_args,
+            debug=debug,
+            env_kwargs=env_kwargs,
+        )
+    except Exception as exc:
+        print(f'Planner failed for seed={seed}, scale={scale:.2f}: {exc}')
+        _save_failed_context_artifacts(save_dir)
+        generation_result = _build_generation_result(status='planner_exception')
 
     # Start linear.
     # num_trajectories_coll, num_trajectories_free = generate_linear_trajectories(
@@ -791,12 +884,12 @@ def experiment(
     # End linear.
 
     metadata.update(
-        num_trajectories_generated=num_trajectories_coll + num_trajectories_free,
-        num_trajectories_generated_coll=num_trajectories_coll,
-        num_trajectories_generated_free=num_trajectories_free,
+        status=generation_result['status'],
+        num_trajectories_generated=generation_result['num_trajectories_coll'] + generation_result['num_trajectories_free'],
+        num_trajectories_generated_coll=generation_result['num_trajectories_coll'],
+        num_trajectories_generated_free=generation_result['num_trajectories_free'],
     )
-    with open(os.path.join(results_dir, 'metadata.yaml'), 'w') as f:
-        yaml.dump(metadata, f, Dumper=yaml.Dumper)
+    _write_metadata(save_dir, metadata)
 
 
 if __name__ == '__main__':

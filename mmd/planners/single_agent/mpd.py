@@ -31,6 +31,7 @@ from pathlib import Path
 import einops
 import matplotlib.pyplot as plt
 import torch
+import yaml
 from einops._torch_specific import allow_ops_in_compiled_graph  # requires einops>=0.6.1
 from typing import Tuple, List
 
@@ -86,11 +87,14 @@ class MPD(SingleAgentPlanner):
                  n_local_inference_denoising_steps: int,
                  env_scale: float = None,
                  horizon: int = None,
-                 controlnet_checkpoint_path: str = None,
-                 sdf_cache_dir: str = None,
-                 control_scale: float = 1.0,
-                 **kwargs
-                 ):
+                  controlnet_checkpoint_path: str = None,
+                  sdf_cache_dir: str = None,
+                  sdf_channels_cache_dir: str = None,
+                  control_scale: float = 1.0,
+                  controlnet_conditioning_mode: str = None,
+                  use_zero_gated_global_context: bool = None,
+                  **kwargs
+                  ):
         super().__init__()
         # The constraints are stored here. This is a list of ConstraintCost.
         self.constraints = []
@@ -124,10 +128,72 @@ class MPD(SingleAgentPlanner):
 
         args = load_params_from_yaml(os.path.join(model_dir, "args.yaml"))
 
-        if controlnet_checkpoint_path is None and sdf_cache_dir is not None:
-            raise ValueError('sdf_cache_dir was provided without controlnet_checkpoint_path.')
-        if controlnet_checkpoint_path is not None and sdf_cache_dir is None:
-            raise ValueError('controlnet_checkpoint_path requires sdf_cache_dir to be provided.')
+        if controlnet_checkpoint_path is None and (sdf_cache_dir is not None or sdf_channels_cache_dir is not None):
+            raise ValueError('SDF cache directory was provided without controlnet_checkpoint_path.')
+        if controlnet_checkpoint_path is not None and sdf_cache_dir is None and sdf_channels_cache_dir is None:
+            raise ValueError(
+                'controlnet_checkpoint_path requires sdf_cache_dir (legacy) or sdf_channels_cache_dir (2-channel).'
+            )
+        if sdf_cache_dir is not None and sdf_channels_cache_dir is not None:
+            raise ValueError('Provide only one of sdf_cache_dir or sdf_channels_cache_dir.')
+
+        controlnet_config = None
+        controlnet_config_path = None
+        controlnet_sdf_in_channels = None
+        controlnet_spatial_pyramid_channels = None
+        controlnet_sdf_channels_target_size = None
+        controlnet_residual_timestep_gate_min = 0.1
+        if controlnet_checkpoint_path is not None:
+            controlnet_config, controlnet_config_path = self._load_controlnet_config(controlnet_checkpoint_path)
+            if controlnet_config is not None:
+                self._validate_controlnet_arch_config(controlnet_config, controlnet_config_path)
+                controlnet_conditioning_mode = self._resolve_controlnet_config_value(
+                    'controlnet_conditioning_mode',
+                    controlnet_conditioning_mode,
+                    controlnet_config.get('conditioning_mode'),
+                    controlnet_config_path,
+                )
+                use_zero_gated_global_context = self._resolve_controlnet_config_value(
+                    'use_zero_gated_global_context',
+                    use_zero_gated_global_context,
+                    controlnet_config.get('use_zero_gated_global_context'),
+                    controlnet_config_path,
+                )
+                controlnet_sdf_in_channels = controlnet_config.get('sdf_in_channels')
+                controlnet_spatial_pyramid_channels = self._as_int_tuple(
+                    controlnet_config.get('spatial_pyramid_channels'), 'spatial_pyramid_channels', controlnet_config_path
+                )
+                controlnet_sdf_channels_target_size = controlnet_config.get('sdf_channels_target_size')
+                controlnet_residual_timestep_gate_min = float(controlnet_config.get('residual_timestep_gate_min', 0.1))
+            else:
+                print(
+                    f'[MPD] Warning: ControlNet checkpoint has no controlnet_config.yaml metadata; '
+                    f'using CLI/experiment ControlNet settings for {controlnet_checkpoint_path}'
+                )
+
+            if controlnet_conditioning_mode is None:
+                controlnet_conditioning_mode = 'legacy_global'
+            if use_zero_gated_global_context is None:
+                use_zero_gated_global_context = True
+
+            if controlnet_conditioning_mode == 'spatial':
+                if sdf_channels_cache_dir is None:
+                    raise ValueError('Spatial ControlNet inference requires sdf_channels_cache_dir; legacy sdf_cache_dir is not valid.')
+                if sdf_cache_dir is not None:
+                    raise ValueError('Spatial ControlNet inference received sdf_cache_dir; use only sdf_channels_cache_dir.')
+            elif controlnet_conditioning_mode == 'legacy_global':
+                if sdf_cache_dir is None:
+                    raise ValueError('legacy_global ControlNet inference requires sdf_cache_dir.')
+                if sdf_channels_cache_dir is not None:
+                    raise ValueError('legacy_global ControlNet inference received sdf_channels_cache_dir; use only sdf_cache_dir.')
+
+        if controlnet_config is not None and controlnet_config.get('predict_epsilon') is not None:
+            if bool(controlnet_config['predict_epsilon']) != bool(args['predict_epsilon']):
+                raise ValueError(
+                    f"ControlNet predict_epsilon mismatch: checkpoint metadata at {controlnet_config_path} has "
+                    f"predict_epsilon={controlnet_config['predict_epsilon']}, but base model args.yaml has "
+                    f"predict_epsilon={args['predict_epsilon']}."
+                )
 
         ####################################
         # Load dataset with env, robot, task. The TrajectoryDataset type is used here.
@@ -187,42 +253,125 @@ class MPD(SingleAgentPlanner):
             from mmd.models.diffusion_models.controlnet import MMDControlNet, ControlNetInferenceWrapper
             from mmd.models.helpers.map_encoder import resize_sdf
 
-            controlnet = MMDControlNet(base_model=diffusion_model.model)
+            scale = 1.0 if env_scale is None else env_scale
+            scale = round(scale * 100) / 100.0
+
+            sdf_path = None
+            sdf_grid = None
+            sdf_limits = None
+            sdf_in_channels = None
+
+            if sdf_channels_cache_dir is not None:
+                sdf_path = os.path.join(sdf_channels_cache_dir, f'sdf_channels_scale_{scale:.2f}.pt')
+                if not os.path.exists(sdf_path):
+                    raise FileNotFoundError(
+                        f'Could not find cached SDF channels for env_scale={scale:.2f} at {sdf_path}'
+                    )
+
+                sdf_obj = torch.load(sdf_path, map_location=tensor_args['device'])
+                if not isinstance(sdf_obj, dict) or 'channels' not in sdf_obj:
+                    raise ValueError(
+                        f'Expected dict with key "channels" at {sdf_path}; '
+                        f'got type={type(sdf_obj)}'
+                    )
+                if controlnet_conditioning_mode == 'spatial':
+                    self._validate_sdf_channel_metadata(sdf_obj, sdf_path)
+                    sdf_limits = sdf_obj['limits']
+                sdf_grid = sdf_obj['channels']
+                if sdf_grid.dim() == 3:
+                    sdf_grid = sdf_grid.unsqueeze(0)
+                elif sdf_grid.dim() != 4:
+                    raise ValueError(f'Expected cached SDF channels with [C,H,W] or [B,C,H,W], got {tuple(sdf_grid.shape)}')
+                if sdf_grid.shape[0] != 1:
+                    raise ValueError(f'Expected single cached map with batch=1, got {tuple(sdf_grid.shape)}')
+
+                sdf_grid = sdf_grid.float().to(**tensor_args)
+                sdf_in_channels = sdf_grid.shape[1]
+            else:
+                sdf_path = os.path.join(sdf_cache_dir, f'sdf_scale_{scale:.2f}.pt')
+                if not os.path.exists(sdf_path):
+                    raise FileNotFoundError(
+                        f'Could not find cached SDF for env_scale={scale:.2f} at {sdf_path}'
+                    )
+
+                sdf_obj = torch.load(sdf_path, map_location=tensor_args['device'])
+                if isinstance(sdf_obj, dict):
+                    if 'sdf' not in sdf_obj:
+                        raise ValueError(
+                            f"Cached SDF file at {sdf_path} is a dict but has no 'sdf' key. "
+                            f"Keys: {sorted(sdf_obj.keys())}"
+                        )
+                    sdf_grid = sdf_obj['sdf']
+                    sdf_limits = sdf_obj.get('env_limits', sdf_obj.get('limits', env.limits))
+                else:
+                    sdf_grid = sdf_obj
+                    sdf_limits = env.limits
+                sdf_grid = resize_sdf(sdf_grid, target_size=64).to(**tensor_args)
+                sdf_in_channels = 1
+
+            if controlnet_conditioning_mode == 'spatial' and sdf_in_channels != 2:
+                raise ValueError(
+                    f'Spatial ControlNet inference requires 2-channel SDF cache, got sdf_in_channels={sdf_in_channels}'
+                )
+            if controlnet_sdf_in_channels is not None and sdf_in_channels != int(controlnet_sdf_in_channels):
+                raise ValueError(
+                    f'ControlNet SDF channel mismatch: checkpoint metadata expects sdf_in_channels='
+                    f'{controlnet_sdf_in_channels}, but cached SDF has {sdf_in_channels} channels at {sdf_path}.'
+                )
+            if controlnet_conditioning_mode == 'spatial' and controlnet_sdf_channels_target_size is not None:
+                target_size = int(controlnet_sdf_channels_target_size)
+                if tuple(sdf_grid.shape[-2:]) != (target_size, target_size):
+                    raise ValueError(
+                        f'ControlNet SDF target-size mismatch: checkpoint metadata expects '
+                        f'{target_size}x{target_size}, but cached SDF shape is {tuple(sdf_grid.shape)} at {sdf_path}.'
+                    )
+
+            controlnet_kwargs = dict(
+                base_model=diffusion_model.model,
+                sdf_in_channels=sdf_in_channels,
+                conditioning_mode=controlnet_conditioning_mode,
+                use_zero_gated_global_context=use_zero_gated_global_context,
+                n_diffusion_steps=diffusion_model.n_diffusion_steps,
+                residual_timestep_gate_min=controlnet_residual_timestep_gate_min,
+            )
+            if controlnet_spatial_pyramid_channels is not None:
+                controlnet_kwargs['spatial_pyramid_channels'] = controlnet_spatial_pyramid_channels
+            controlnet = MMDControlNet(**controlnet_kwargs)
             controlnet = controlnet.to(device=tensor_args['device'])
             controlnet.load_state_dict(
                 torch.load(controlnet_checkpoint_path, map_location=tensor_args['device'])
             )
             controlnet.eval()
 
-            scale = 1.0 if env_scale is None else env_scale
-            scale = round(scale * 100) / 100.0
-            sdf_path = os.path.join(sdf_cache_dir, f'sdf_scale_{scale:.2f}.pt')
-            if not os.path.exists(sdf_path):
-                raise FileNotFoundError(
-                    f'Could not find cached SDF for env_scale={scale:.2f} at {sdf_path}'
+            traj_normalizer = dataset.normalizer.normalizers[dataset.field_key_traj]
+            traj_pos_mins = traj_normalizer.mins[:robot.q_dim].detach().to(**tensor_args)
+            traj_pos_maxs = traj_normalizer.maxs[:robot.q_dim].detach().to(**tensor_args)
+            if controlnet_config is not None and controlnet_conditioning_mode == 'spatial':
+                self._validate_controlnet_normalizer_stats(
+                    controlnet_config,
+                    traj_pos_mins=traj_pos_mins,
+                    traj_pos_maxs=traj_pos_maxs,
+                    config_path=controlnet_config_path,
                 )
-
-            sdf_grid = torch.load(sdf_path, map_location=tensor_args['device'])
-            if isinstance(sdf_grid, dict):
-                if 'sdf' not in sdf_grid:
-                    raise ValueError(
-                        f"Cached SDF file at {sdf_path} is a dict but has no 'sdf' key. "
-                        f"Keys: {sorted(sdf_grid.keys())}"
-                    )
-                sdf_grid = sdf_grid['sdf']
-            sdf_grid = resize_sdf(sdf_grid, target_size=64).to(**tensor_args)
+            if sdf_limits is not None:
+                sdf_limits = sdf_limits.detach().to(**tensor_args) if torch.is_tensor(sdf_limits) else torch.tensor(sdf_limits, **tensor_args)
 
             diffusion_model.model = ControlNetInferenceWrapper(
                 base_model=diffusion_model.model,
                 controlnet=controlnet,
                 sdf_grid=sdf_grid,
                 control_scale=control_scale,
+                sdf_limits=sdf_limits,
+                traj_pos_mins=traj_pos_mins,
+                traj_pos_maxs=traj_pos_maxs,
             )
             diffusion_model.eval()
 
             print(f'[MPD] Loaded ControlNet checkpoint: {controlnet_checkpoint_path}')
             print(f'[MPD] Loaded cached SDF: {sdf_path}')
+            print(f'[MPD] Cached map shape: {tuple(sdf_grid.shape)}')
             print(f'[MPD] Using control scale: {control_scale:.3f}')
+            print(f'[MPD] ControlNet conditioning mode: {controlnet_conditioning_mode}')
 
         model = diffusion_model
 
@@ -356,6 +505,97 @@ class MPD(SingleAgentPlanner):
                  t_start_guide=self.t_start_guide,
                  noise_std_extra_schedule_fn=lambda x: 0.5,
         )
+
+    @staticmethod
+    def _load_controlnet_config(controlnet_checkpoint_path):
+        checkpoint_path = Path(controlnet_checkpoint_path)
+        candidates = [
+            checkpoint_path.parent / 'controlnet_config.yaml',
+            checkpoint_path.parent.parent / 'controlnet_config.yaml',
+        ]
+        seen_candidates = []
+        for config_path in candidates:
+            if config_path in seen_candidates:
+                continue
+            seen_candidates.append(config_path)
+            if config_path.exists():
+                with open(config_path, 'r') as f:
+                    config = yaml.safe_load(f)
+                if not isinstance(config, dict):
+                    raise ValueError(f'Expected dict in ControlNet metadata file {config_path}, got {type(config)}')
+                print(f'[MPD] Loaded ControlNet metadata: {config_path}')
+                return config, config_path
+        return None, None
+
+    @staticmethod
+    def _resolve_controlnet_config_value(name, requested_value, metadata_value, config_path):
+        if metadata_value is None:
+            return requested_value
+        if requested_value is not None and requested_value != metadata_value:
+            raise ValueError(
+                f'ControlNet {name} mismatch: checkpoint metadata at {config_path} has {metadata_value}, '
+                f'but CLI/experiment config requested {requested_value}. Leave the value unset or match the checkpoint.'
+            )
+        return metadata_value
+
+    @staticmethod
+    def _as_int_tuple(value, name, config_path):
+        if value is None:
+            return None
+        try:
+            return tuple(int(item) for item in value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'Expected {name} to be a sequence in {config_path}, got {value}') from exc
+
+    @staticmethod
+    def _validate_controlnet_arch_config(config, config_path):
+        arch_version = config.get('controlnet_arch_version')
+        if arch_version is not None and int(arch_version) != 1:
+            raise ValueError(
+                f'Unsupported controlnet_arch_version={arch_version} in {config_path}; expected version 1.'
+            )
+        conditioning_mode = config.get('conditioning_mode')
+        if conditioning_mode is not None and conditioning_mode not in {'legacy_global', 'spatial'}:
+            raise ValueError(
+                f"Unknown conditioning_mode={conditioning_mode} in {config_path}; expected 'legacy_global' or 'spatial'."
+            )
+
+    @staticmethod
+    def _validate_controlnet_normalizer_stats(controlnet_config, traj_pos_mins, traj_pos_maxs, config_path, atol=1e-5):
+        expected_mins = controlnet_config.get('traj_pos_mins')
+        expected_maxs = controlnet_config.get('traj_pos_maxs')
+        if expected_mins is None or expected_maxs is None:
+            return
+        expected_mins = torch.tensor(expected_mins, device=traj_pos_mins.device, dtype=traj_pos_mins.dtype)
+        expected_maxs = torch.tensor(expected_maxs, device=traj_pos_maxs.device, dtype=traj_pos_maxs.dtype)
+        if not torch.allclose(traj_pos_mins, expected_mins, atol=atol, rtol=0.0):
+            raise ValueError(
+                f'ControlNet normalizer mins mismatch: metadata at {config_path} has '
+                f'{expected_mins.detach().cpu().tolist()}, inference dataset has {traj_pos_mins.detach().cpu().tolist()}.'
+            )
+        if not torch.allclose(traj_pos_maxs, expected_maxs, atol=atol, rtol=0.0):
+            raise ValueError(
+                f'ControlNet normalizer maxs mismatch: metadata at {config_path} has '
+                f'{expected_maxs.detach().cpu().tolist()}, inference dataset has {traj_pos_maxs.detach().cpu().tolist()}.'
+            )
+
+    @staticmethod
+    def _validate_sdf_channel_metadata(sdf_obj, sdf_path):
+        required_keys = {'channels', 'limits', 'scale', 'target_size', 'channel_order', 'version'}
+        missing_keys = sorted(required_keys - set(sdf_obj.keys()))
+        if missing_keys:
+            raise ValueError(f'Missing SDF channel metadata keys in {sdf_path}: {missing_keys}')
+        if int(sdf_obj['version']) != 1:
+            raise ValueError(f"Expected SDF channel cache version 1 in {sdf_path}, got {sdf_obj['version']}")
+        if list(sdf_obj['channel_order']) != ['sdf_cur', 'delta_sdf']:
+            raise ValueError(
+                f"Expected channel_order ['sdf_cur', 'delta_sdf'] in {sdf_path}, got {sdf_obj['channel_order']}"
+            )
+        limits = sdf_obj['limits']
+        if not torch.is_tensor(limits):
+            limits = torch.tensor(limits)
+        if limits.shape != (2, 2):
+            raise ValueError(f'Expected SDF limits with shape [2, 2] in {sdf_path}, got {tuple(limits.shape)}')
 
     def __call__(self, start_state_pos, goal_state_pos, constraints_l=None, experience: PathBatchExperience = None,
                  *args,

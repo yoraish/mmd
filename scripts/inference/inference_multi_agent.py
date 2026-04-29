@@ -125,7 +125,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         'env_scale': test_config.env_scale,
         'controlnet_checkpoint_path': test_config.controlnet_checkpoint_path,
         'sdf_cache_dir': test_config.sdf_cache_dir,
+        'sdf_channels_cache_dir': test_config.sdf_channels_cache_dir,
         'control_scale': test_config.control_scale,
+        'controlnet_conditioning_mode': test_config.controlnet_conditioning_mode,
+        'use_zero_gated_global_context': test_config.use_zero_gated_global_context,
     }
     high_level_planner_model_args = {
         'is_xcbs': True if test_config.multi_agent_planner_class in ["XECBS", "XCBS"] else False,

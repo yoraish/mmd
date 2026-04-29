@@ -100,7 +100,11 @@ class MPDEnsemble(SingleAgentPlanner):
                  ):
         super().__init__()
 
-        if kwargs.get('controlnet_checkpoint_path') is not None or kwargs.get('sdf_cache_dir') is not None:
+        if (
+            kwargs.get('controlnet_checkpoint_path') is not None
+            or kwargs.get('sdf_cache_dir') is not None
+            or kwargs.get('sdf_channels_cache_dir') is not None
+        ):
             raise ValueError('ControlNet inference is currently supported only for MPD, not MPDEnsemble.')
 
         # The constraints are stored here. This is a list of ConstraintCost.

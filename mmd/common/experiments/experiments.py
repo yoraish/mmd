@@ -74,7 +74,10 @@ class MultiAgentPlanningExperimentConfig:
     # Optional ControlNet inference configuration
     controlnet_checkpoint_path: str = None
     sdf_cache_dir: str = None
+    sdf_channels_cache_dir: str = None
     control_scale: float = 1.0
+    controlnet_conditioning_mode: str = None
+    use_zero_gated_global_context: bool = None
 
     def get_single_trial_configs_from_experiment_config(self):
         single_trial_configs = []
@@ -105,7 +108,10 @@ class MultiAgentPlanningExperimentConfig:
                     single_trial_config.hyperparam_overrides = self.hyperparam_overrides
                     single_trial_config.controlnet_checkpoint_path = self.controlnet_checkpoint_path
                     single_trial_config.sdf_cache_dir = self.sdf_cache_dir
+                    single_trial_config.sdf_channels_cache_dir = self.sdf_channels_cache_dir
                     single_trial_config.control_scale = self.control_scale
+                    single_trial_config.controlnet_conditioning_mode = self.controlnet_conditioning_mode
+                    single_trial_config.use_zero_gated_global_context = self.use_zero_gated_global_context
                     single_trial_config.start_state_pos_l, single_trial_config.goal_state_pos_l, \
                         single_trial_config.global_model_ids, single_trial_config.agent_skeleton_l = \
                         start_state_pos_l_l[trial_number], goal_state_pos_l_l[trial_number], \
@@ -161,7 +167,10 @@ class MultiAgentPlanningSingleTrialConfig:
     # Optional ControlNet inference configuration
     controlnet_checkpoint_path: str = None
     sdf_cache_dir: str = None
+    sdf_channels_cache_dir: str = None
     control_scale: float = 1.0
+    controlnet_conditioning_mode: str = None
+    use_zero_gated_global_context: bool = None
     # The starts and goals, models ids, and skeletons.
     start_state_pos_l = []
     goal_state_pos_l = []

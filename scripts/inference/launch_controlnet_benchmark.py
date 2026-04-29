@@ -9,6 +9,7 @@ the user can inspect and launch long runs manually.
 import argparse
 import shlex
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from mmd.config.mmd_params import MMDParams as params
@@ -19,6 +20,8 @@ INFERENCE_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_DIR = INFERENCE_DIR / 'gpu_scripts'
 DEFAULT_MANIFEST_PATH = DEFAULT_OUTPUT_DIR / 'controlnet_benchmark_manifest.txt'
 DEFAULT_TMUX_SCRIPT_PATH = DEFAULT_OUTPUT_DIR / 'launch_controlnet_benchmark_tmux.sh'
+CONDA_SH_PATH = Path('/home/dsi/yefimnu/miniconda3/etc/profile.d/conda.sh')
+CONDA_ENV_PREFIX = Path('/home/dsi/yefimnu/miniconda3/envs/mmd')
 DEFAULT_EMA_CHECKPOINT = (
     BASE / 'logs_controlnet_full' / '0' / 'checkpoints' / 'ema_controlnet_final_state_dict.pth'
 )
@@ -27,6 +30,9 @@ DEFAULT_BESTVAL_CHECKPOINT = (
 )
 DEFAULT_SDF_CACHE_DIR = (
     BASE / 'data_trained_models' / 'EnvConveyor2D-RobotPlanarDisk' / 'controlnet' / 'sdf_cache'
+)
+DEFAULT_SDF_CHANNELS_CACHE_DIR = (
+    BASE / 'data_trained_models' / 'EnvConveyor2D-RobotPlanarDisk' / 'controlnet' / 'sdf_channels_cache_2ch_256'
 )
 
 DEFAULT_SCALES = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
@@ -132,6 +138,32 @@ def parse_args():
         help='Directory containing cached sdf_scale_XX.pt files for ControlNet runs',
     )
     parser.add_argument(
+        '--sdf_channels_cache_dir',
+        type=str,
+        default=str(DEFAULT_SDF_CHANNELS_CACHE_DIR),
+        help='Directory containing sdf_channels_scale_XX.pt files for spatial ControlNet runs',
+    )
+    parser.add_argument(
+        '--controlnet_conditioning_mode',
+        type=str,
+        choices=['legacy_global', 'spatial'],
+        default=None,
+        help='ControlNet architecture mode used in generated ControlNet commands; defaults to checkpoint metadata',
+    )
+    parser.add_argument(
+        '--use_zero_gated_global_context',
+        dest='use_zero_gated_global_context',
+        action='store_true',
+        help='Enable optional zero-gated global context in generated spatial ControlNet commands',
+    )
+    parser.add_argument(
+        '--no_zero_gated_global_context',
+        dest='use_zero_gated_global_context',
+        action='store_false',
+        help='Disable optional zero-gated global context in generated spatial ControlNet commands',
+    )
+    parser.set_defaults(use_zero_gated_global_context=None)
+    parser.add_argument(
         '--num_workers',
         type=int,
         default=0,
@@ -217,17 +249,59 @@ def parse_args():
     return parser.parse_args()
 
 
-def validate_args(args):
-    ema_checkpoint = Path(args.ema_checkpoint_path)
-    bestval_checkpoint = Path(args.bestval_checkpoint_path)
-    sdf_cache_dir = Path(args.sdf_cache_dir)
+@lru_cache(maxsize=None)
+def load_controlnet_metadata(checkpoint_path):
+    checkpoint_path = Path(checkpoint_path)
+    candidates = [
+        checkpoint_path.parent / 'controlnet_config.yaml',
+        checkpoint_path.parent.parent / 'controlnet_config.yaml',
+    ]
+    for config_path in candidates:
+        if config_path.exists():
+            import yaml
+            with open(config_path, 'r') as f:
+                config = yaml.safe_load(f)
+            if not isinstance(config, dict):
+                raise ValueError(f'Expected dict in ControlNet metadata file {config_path}, got {type(config)}')
+            return config, config_path
+    return None, None
 
-    if not ema_checkpoint.exists():
-        raise FileNotFoundError(f'EMA checkpoint not found: {ema_checkpoint}')
-    if not bestval_checkpoint.exists():
-        raise FileNotFoundError(f'Best-val checkpoint not found: {bestval_checkpoint}')
-    if not sdf_cache_dir.exists():
-        raise FileNotFoundError(f'SDF cache directory not found: {sdf_cache_dir}')
+
+def resolve_controlnet_conditioning_mode(args, checkpoint_path):
+    config, config_path = load_controlnet_metadata(checkpoint_path)
+    metadata_mode = None if config is None else config.get('conditioning_mode')
+    if metadata_mode is not None and metadata_mode not in {'legacy_global', 'spatial'}:
+        raise ValueError(f'Unknown conditioning_mode={metadata_mode} in {config_path}')
+    if args.controlnet_conditioning_mode is not None and metadata_mode is not None:
+        if args.controlnet_conditioning_mode != metadata_mode:
+            raise ValueError(
+                f'ControlNet conditioning mode mismatch: checkpoint metadata at {config_path} has '
+                f'{metadata_mode}, but CLI requested {args.controlnet_conditioning_mode}.'
+            )
+    return args.controlnet_conditioning_mode or metadata_mode or 'legacy_global'
+
+
+def iter_enabled_controlnet_checkpoints(args):
+    if not args.skip_ema:
+        yield 'EMA', args.ema_checkpoint_path
+    yield 'Best-val', args.bestval_checkpoint_path
+
+
+def resolve_cache_path_for_mode(args, effective_mode):
+    if effective_mode == 'spatial':
+        return Path(args.sdf_channels_cache_dir)
+    return Path(args.sdf_cache_dir)
+
+
+def validate_args(args):
+    for checkpoint_label, checkpoint_path in iter_enabled_controlnet_checkpoints(args):
+        checkpoint_path = Path(checkpoint_path)
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f'{checkpoint_label} checkpoint not found: {checkpoint_path}')
+        effective_mode = resolve_controlnet_conditioning_mode(args, checkpoint_path)
+        cache_path = resolve_cache_path_for_mode(args, effective_mode)
+        if not cache_path.exists():
+            raise FileNotFoundError(f'{checkpoint_label} {effective_mode} cache directory not found: {cache_path}')
 
     if args.num_trials_per_combination <= 0:
         raise ValueError('num_trials_per_combination must be positive.')
@@ -297,8 +371,17 @@ def build_controlnet_command(args, checkpoint_path, run_label, hyperparam_overri
         '--seed', str(args.seed),
         '--control_scale', str(args.control_scale),
         '--controlnet_checkpoint_path', str(checkpoint_path),
-        '--sdf_cache_dir', str(args.sdf_cache_dir),
     ]
+    effective_mode = resolve_controlnet_conditioning_mode(args, checkpoint_path)
+    command.extend(['--controlnet_conditioning_mode', effective_mode])
+    if effective_mode == 'spatial':
+        command.extend(['--sdf_channels_cache_dir', str(args.sdf_channels_cache_dir)])
+    else:
+        command.extend(['--sdf_cache_dir', str(args.sdf_cache_dir)])
+    if args.use_zero_gated_global_context is True:
+        command.append('--use_zero_gated_global_context')
+    elif args.use_zero_gated_global_context is False:
+        command.append('--no_zero_gated_global_context')
     if hyperparam_overrides is not None:
         command.extend(flatten_hyperparam_args(hyperparam_overrides))
     if not args.render_animation:
@@ -390,6 +473,15 @@ def build_script_body(gpu_id, labeled_commands):
         '#!/bin/bash',
         'set -euo pipefail',
         f'export CUDA_VISIBLE_DEVICES={gpu_id}',
+        f'CONDA_SH={shlex.quote(str(CONDA_SH_PATH))}',
+        f'CONDA_ENV_PREFIX={shlex.quote(str(CONDA_ENV_PREFIX))}',
+        'if [ -f "$CONDA_SH" ]; then',
+        '  source "$CONDA_SH"',
+        'else',
+        "  echo 'Miniconda activation script not found: ' \"$CONDA_SH\"",
+        '  exit 1',
+        'fi',
+        'conda activate "$CONDA_ENV_PREFIX"',
         f'cd {shlex.quote(str(INFERENCE_DIR))}',
         '',
     ]
@@ -573,10 +665,20 @@ def build_manifest(
         f'ControlNet trials: {total_controlnet_trials}',
         f'Total trials: {total_trials}',
         '',
-        'Checkpoints:',
-        f'- EMA: {args.ema_checkpoint_path}',
-        f'- Best-val: {args.bestval_checkpoint_path}',
-        f'- SDF cache: {args.sdf_cache_dir}',
+        'ControlNet checkpoints and caches:',
+    ])
+
+    if args.skip_ema:
+        lines.append('- EMA: skipped')
+    for checkpoint_label, checkpoint_path in iter_enabled_controlnet_checkpoints(args):
+        effective_mode = resolve_controlnet_conditioning_mode(args, checkpoint_path)
+        cache_path = resolve_cache_path_for_mode(args, effective_mode)
+        lines.append(
+            f'- {checkpoint_label}: checkpoint={checkpoint_path}, effective_mode={effective_mode}, cache_path={cache_path}'
+        )
+
+    lines.extend([
+        f'- Zero-gated global context: {args.use_zero_gated_global_context}',
         '',
         'Generated scripts:',
     ])

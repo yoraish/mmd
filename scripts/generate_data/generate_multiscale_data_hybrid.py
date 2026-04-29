@@ -6,7 +6,9 @@ identical to scripts/generate_data/generate_trajectories.py; only the environmen
 scale differs per experiment.
 
 Outputs land at:
-    data_trajectories/<env_id>-<robot_id>-multiscale-hybrid/scale_X.XX/<seed>/{trajs-free.pt, trajs-collision.pt, results_data_dict.pickle, metadata.yaml, trajectories.png, trajectories_2d.png}
+    data_trajectories/<env_id>-<robot_id>-multiscale-hybrid/scale_X.XX/<seed>/
+
+Successful contexts include `trajs-free.pt`; failed or zero-free contexts omit it.
 
 This layout is what ControlNetTrajectoryDataset.load_trajectories() expects.
 """
@@ -82,7 +84,16 @@ def experiment(
     with open(os.path.join(save_dir, 'metadata.yaml'), 'w') as f:
         yaml.dump(metadata, f, Dumper=yaml.Dumper)
 
-    num_trajectories_coll, num_trajectories_free = generate_collision_free_trajectories(
+    args_data = {
+        'threshold_start_goal_pos': float(threshold_start_goal_pos),
+        'obstacle_cutoff_margin': float(obstacle_cutoff_margin),
+        'env_scale': float(scale),
+        'seed': int(seed),
+    }
+    with open(os.path.join(save_dir, 'args.yaml'), 'w') as f:
+        yaml.dump(args_data, f, Dumper=yaml.Dumper)
+
+    generation_result = generate_collision_free_trajectories(
         env_id,
         robot_id,
         num_trajectories,
@@ -98,9 +109,10 @@ def experiment(
     )
 
     metadata.update(
-        num_trajectories_generated=num_trajectories_coll + num_trajectories_free,
-        num_trajectories_generated_coll=num_trajectories_coll,
-        num_trajectories_generated_free=num_trajectories_free,
+        status=generation_result['status'],
+        num_trajectories_generated=generation_result['num_trajectories_coll'] + generation_result['num_trajectories_free'],
+        num_trajectories_generated_coll=generation_result['num_trajectories_coll'],
+        num_trajectories_generated_free=generation_result['num_trajectories_free'],
     )
     with open(os.path.join(save_dir, 'metadata.yaml'), 'w') as f:
         yaml.dump(metadata, f, Dumper=yaml.Dumper)

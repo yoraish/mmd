@@ -26,6 +26,7 @@ import argparse
 import json
 import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -40,6 +41,7 @@ from launch_multi_agent_experiment import run_multi_agent_experiment
 BASE = Path(__file__).resolve().parents[2]
 DEFAULT_CONTROLNET_CHECKPOINT = BASE / 'logs_controlnet_full' / '0' / 'checkpoints' / 'ema_controlnet_final_state_dict.pth'
 DEFAULT_SDF_CACHE_DIR = BASE / 'data_trained_models' / 'EnvConveyor2D-RobotPlanarDisk' / 'controlnet' / 'sdf_cache'
+DEFAULT_SDF_CHANNELS_CACHE_DIR = BASE / 'data_trained_models' / 'EnvConveyor2D-RobotPlanarDisk' / 'controlnet' / 'sdf_channels_cache_2ch_256'
 
 
 def parse_args():
@@ -120,11 +122,37 @@ def parse_args():
         help='Directory containing sdf_scale_XX.pt cache files',
     )
     parser.add_argument(
+        '--sdf_channels_cache_dir',
+        type=str,
+        default=str(DEFAULT_SDF_CHANNELS_CACHE_DIR),
+        help='Directory containing sdf_channels_scale_XX.pt files for spatial ControlNet',
+    )
+    parser.add_argument(
         '--control_scale',
         type=float,
         default=1.0,
         help='Uniform ControlNet residual scale at inference (default: 1.0)',
     )
+    parser.add_argument(
+        '--controlnet_conditioning_mode',
+        type=str,
+        choices=['legacy_global', 'spatial'],
+        default=None,
+        help='ControlNet architecture mode (default: read from checkpoint metadata when available)',
+    )
+    parser.add_argument(
+        '--use_zero_gated_global_context',
+        dest='use_zero_gated_global_context',
+        action='store_true',
+        help='Enable optional zero-gated global context in spatial ControlNet',
+    )
+    parser.add_argument(
+        '--no_zero_gated_global_context',
+        dest='use_zero_gated_global_context',
+        action='store_false',
+        help='Disable optional zero-gated global context in spatial ControlNet',
+    )
+    parser.set_defaults(use_zero_gated_global_context=None)
     parser.add_argument(
         '--run_label',
         type=str,
@@ -147,6 +175,38 @@ def parse_args():
     parser.add_argument('--n_guide_steps', type=int, default=None)
 
     return parser.parse_args()
+
+
+@lru_cache(maxsize=None)
+def load_controlnet_metadata(checkpoint_path):
+    checkpoint_path = Path(checkpoint_path)
+    candidates = [
+        checkpoint_path.parent / 'controlnet_config.yaml',
+        checkpoint_path.parent.parent / 'controlnet_config.yaml',
+    ]
+    for config_path in candidates:
+        if config_path.exists():
+            import yaml
+            with open(config_path, 'r') as f:
+                config = yaml.safe_load(f)
+            if not isinstance(config, dict):
+                raise ValueError(f'Expected dict in ControlNet metadata file {config_path}, got {type(config)}')
+            return config, config_path
+    return None, None
+
+
+def resolve_controlnet_conditioning_mode(args):
+    config, config_path = load_controlnet_metadata(args.controlnet_checkpoint_path)
+    metadata_mode = None if config is None else config.get('conditioning_mode')
+    if metadata_mode is not None and metadata_mode not in {'legacy_global', 'spatial'}:
+        raise ValueError(f'Unknown conditioning_mode={metadata_mode} in {config_path}')
+    if args.controlnet_conditioning_mode is not None and metadata_mode is not None:
+        if args.controlnet_conditioning_mode != metadata_mode:
+            raise ValueError(
+                f'ControlNet conditioning mode mismatch: checkpoint metadata at {config_path} has '
+                f'{metadata_mode}, but CLI requested {args.controlnet_conditioning_mode}.'
+            )
+    return args.controlnet_conditioning_mode or metadata_mode or 'legacy_global'
 
 
 def build_hyperparam_overrides(args):
@@ -188,8 +248,15 @@ def build_experiment_config(args, env_scale, mode, hyperparam_overrides):
 
     if mode == 'controlnet':
         experiment_config.controlnet_checkpoint_path = args.controlnet_checkpoint_path
-        experiment_config.sdf_cache_dir = args.sdf_cache_dir
+        experiment_config.controlnet_conditioning_mode = args.resolved_controlnet_conditioning_mode
+        if args.resolved_controlnet_conditioning_mode == 'spatial':
+            experiment_config.sdf_cache_dir = None
+            experiment_config.sdf_channels_cache_dir = args.sdf_channels_cache_dir
+        else:
+            experiment_config.sdf_cache_dir = args.sdf_cache_dir
+            experiment_config.sdf_channels_cache_dir = None
         experiment_config.control_scale = args.control_scale
+        experiment_config.use_zero_gated_global_context = args.use_zero_gated_global_context
 
     return experiment_config
 
@@ -199,12 +266,21 @@ def validate_args(args):
         return
 
     controlnet_checkpoint_path = Path(args.controlnet_checkpoint_path)
-    sdf_cache_dir = Path(args.sdf_cache_dir)
 
     if not controlnet_checkpoint_path.exists():
         raise FileNotFoundError(f'ControlNet checkpoint not found: {controlnet_checkpoint_path}')
-    if not sdf_cache_dir.exists():
-        raise FileNotFoundError(f'SDF cache directory not found: {sdf_cache_dir}')
+
+    args.resolved_controlnet_conditioning_mode = resolve_controlnet_conditioning_mode(args)
+    if args.resolved_controlnet_conditioning_mode == 'spatial':
+        if args.sdf_channels_cache_dir is None:
+            raise ValueError('Spatial ControlNet evaluation requires --sdf_channels_cache_dir.')
+        sdf_channels_cache_dir = Path(args.sdf_channels_cache_dir)
+        if not sdf_channels_cache_dir.exists():
+            raise FileNotFoundError(f'SDF channels cache directory not found: {sdf_channels_cache_dir}')
+    else:
+        sdf_cache_dir = Path(args.sdf_cache_dir)
+        if not sdf_cache_dir.exists():
+            raise FileNotFoundError(f'SDF cache directory not found: {sdf_cache_dir}')
 
 
 def print_run_header(evaluation_id, mode, env_scale, args, hyperparam_overrides):
@@ -224,7 +300,10 @@ def print_run_header(evaluation_id, mode, env_scale, args, hyperparam_overrides)
     if mode == 'controlnet':
         print(f'ControlNet checkpoint: {args.controlnet_checkpoint_path}')
         print(f'SDF cache dir: {args.sdf_cache_dir}')
+        print(f'SDF channels cache dir: {args.sdf_channels_cache_dir}')
         print(f'Control scale: {args.control_scale}')
+        print(f'ControlNet conditioning mode: {args.resolved_controlnet_conditioning_mode}')
+        print(f'Zero-gated global context: {args.use_zero_gated_global_context}')
     print(f'Hyperparameter overrides: {hyperparam_overrides}')
     print('=' * 80 + '\n')
 
@@ -260,8 +339,13 @@ def write_run_metadata(results_dir, evaluation_id, mode, env_scale, args, hyperp
         'render_animation': not args.no_render_animation,
         'results_dir': str(results_dir),
         'controlnet_checkpoint_path': args.controlnet_checkpoint_path if mode == 'controlnet' else None,
-        'sdf_cache_dir': args.sdf_cache_dir if mode == 'controlnet' else None,
+        'sdf_cache_dir': args.sdf_cache_dir if mode == 'controlnet' and args.resolved_controlnet_conditioning_mode == 'legacy_global' else None,
+        'sdf_channels_cache_dir': args.sdf_channels_cache_dir if mode == 'controlnet' and args.resolved_controlnet_conditioning_mode == 'spatial' else None,
+        'sdf_cache_kind': 'sdf_channels_2ch' if mode == 'controlnet' and args.resolved_controlnet_conditioning_mode == 'spatial' else 'legacy_sdf' if mode == 'controlnet' else None,
         'control_scale': args.control_scale if mode == 'controlnet' else None,
+        'controlnet_conditioning_mode': args.controlnet_conditioning_mode if mode == 'controlnet' else None,
+        'resolved_controlnet_conditioning_mode': args.resolved_controlnet_conditioning_mode if mode == 'controlnet' else None,
+        'use_zero_gated_global_context': args.use_zero_gated_global_context if mode == 'controlnet' else None,
         'hyperparam_overrides': hyperparam_overrides,
         'cli_args': vars(args),
         'argv': sys.argv,

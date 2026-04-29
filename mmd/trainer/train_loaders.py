@@ -3,8 +3,9 @@ From https://github.com/jacarvalho/mpd-public
 """
 import os
 
+import numpy as np
 import torch
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, random_split, Subset
 
 from mmd import models, losses, datasets, summaries
 from mmd.utils import model_loader, pretrain_helper
@@ -56,12 +57,30 @@ def get_loss(loss_class=None, **kwargs):
     return loss_fn
 
 
+def stratified_split_by_scale(full_dataset, val_set_size=0.05, seed=0):
+    traj_scales = full_dataset.traj_scales
+    scale_values = sorted(set(traj_scales))
+    rng = np.random.default_rng(seed)
+    train_indices, val_indices = [], []
+    for scale in scale_values:
+        idx = [i for i, s in enumerate(traj_scales) if s == scale]
+        n_val = max(1, int(len(idx) * val_set_size))
+        val_pick = rng.choice(idx, size=n_val, replace=False).tolist()
+        val_set = set(val_pick)
+        train_indices.extend(i for i in idx if i not in val_set)
+        val_indices.extend(val_pick)
+
+    return Subset(full_dataset, train_indices), Subset(full_dataset, val_indices)
+
+
 def get_dataset(dataset_class=None,
                 dataset_subdir=None,
                 batch_size=2,
                 val_set_size=0.05,
                 results_dir=None,
                 save_indices=False,
+                shuffle=False,
+                seed=0,
                 **kwargs):
     dataset_class = getattr(datasets, dataset_class)
     print('\n---------------Loading data')
@@ -70,8 +89,11 @@ def get_dataset(dataset_class=None,
     print(full_dataset)
 
     # split into train and validation
-    train_subset, val_subset = random_split(full_dataset, [1-val_set_size, val_set_size])
-    train_dataloader = DataLoader(train_subset, batch_size=batch_size)
+    if hasattr(full_dataset, 'traj_scales'):
+        train_subset, val_subset = stratified_split_by_scale(full_dataset, val_set_size=val_set_size, seed=seed)
+    else:
+        train_subset, val_subset = random_split(full_dataset, [1-val_set_size, val_set_size])
+    train_dataloader = DataLoader(train_subset, batch_size=batch_size, shuffle=shuffle)
     val_dataloader = DataLoader(val_subset, batch_size=batch_size)
 
     if save_indices:
@@ -88,4 +110,3 @@ def get_summary(summary_class=None, **kwargs):
     SummaryClass = getattr(summaries, summary_class)
     summary_fn = SummaryClass(**kwargs).summary_fn
     return summary_fn
-
